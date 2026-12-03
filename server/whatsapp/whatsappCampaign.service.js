@@ -95,7 +95,20 @@ function describeError(err) {
 // ── Stats ───────────────────────────────────────────────────────────────
 
 function emptyStats() {
-  return { total: 0, pending: 0, queued: 0, accepted: 0, sent: 0, delivered: 0, read: 0, failed: 0, skipped: 0, cancelled: 0 };
+  return {
+    total: 0,
+    pending: 0,
+    queued: 0,
+    accepted: 0,
+    sent: 0,
+    delivered: 0,
+    read: 0,
+    failed: 0,
+    skipped: 0,
+    cancelled: 0,
+    awaiting: 0,
+    confirmedSent: 0,
+  };
 }
 
 // "sent" / "delivered" are cumulative (a READ message was also delivered and sent).
@@ -103,6 +116,8 @@ function finaliseStats(raw) {
   const s = { ...raw };
   s.sent = raw.accepted + raw.sent + raw.delivered + raw.read; // accepted by Meta or better
   s.delivered = raw.delivered + raw.read;
+  s.awaiting = raw.accepted; // 🆕 accepted by the API, but Meta hasn't reported sent/delivered/read/failed yet
+  s.confirmedSent = raw.sent + raw.delivered + raw.read; // 🆕 Meta confirmed via webhook
   return s;
 }
 
@@ -760,25 +775,98 @@ export async function applyMessageStatus({ messageId, status, timestamp, errors 
 // fast). Those events are stored unprocessed; this applies them once the
 // wamid exists. Events older than a day (e.g. messages sent by other apps on
 // the same number) are left alone.
-export async function reconcileWebhookEvents() {
-  const events = await prisma.whatsAppWebhookEvent.findMany({
-    where: {
-      processedAt: null,
-      messageId: { not: null },
-      createdAt: { gt: new Date(Date.now() - 24 * 60 * 60_000) },
-    },
-    orderBy: { id: "asc" },
-    take: 500,
-  });
-  for (const ev of events) {
-    const applied = await applyMessageStatus({
-      messageId: ev.messageId,
-      status: ev.status,
-      timestamp: ev.payload?.timestamp,
-      errors: ev.payload?.errors,
+export async function reconcileWebhookEvents({ budgetMs = 15_000 } = {}) {
+  // 🆕 Pages through ALL unprocessed events (by id cursor) instead of only the
+  // oldest 500 — otherwise events for test sends / other apps on the same
+  // number (never matched) fill those 500 slots and starve newer campaign events.
+  const until = Date.now() + budgetMs;
+  const since = new Date(Date.now() - 24 * 60 * 60_000);
+  let cursor = 0;
+  let applied = 0;
+  while (Date.now() < until) {
+    const events = await prisma.whatsAppWebhookEvent.findMany({
+      where: { processedAt: null, messageId: { not: null }, createdAt: { gt: since }, id: { gt: cursor } },
+      orderBy: { id: "asc" },
+      take: 500,
     });
-    if (applied) {
-      await prisma.whatsAppWebhookEvent.update({ where: { id: ev.id }, data: { processedAt: new Date() } });
+    if (!events.length) break;
+    cursor = events[events.length - 1].id;
+
+    // One query to find which of these wamids belong to campaign recipients.
+    const known = new Set(
+      (
+        await prisma.whatsAppCampaignRecipient.findMany({
+          where: { messageId: { in: [...new Set(events.map((e) => e.messageId))] } },
+          select: { messageId: true },
+        })
+      ).map((r) => r.messageId)
+    );
+
+    for (const ev of events) {
+      if (!known.has(ev.messageId)) continue;
+      const ok = await applyMessageStatus({
+        messageId: ev.messageId,
+        status: ev.status,
+        timestamp: ev.payload?.timestamp,
+        errors: ev.payload?.errors,
+      });
+      if (ok) {
+        await prisma.whatsAppWebhookEvent.update({ where: { id: ev.id }, data: { processedAt: new Date() } });
+        applied += 1;
+      }
     }
   }
+  return applied;
+}
+
+// 🆕 Is Meta actually reporting delivery? Messages that sit at ACCEPTED for
+// more than a few minutes mean status webhooks aren't reaching this server.
+const STALE_ACCEPTED_MS = 5 * 60_000;
+
+const REPORT_WINDOW_MS = 24 * 60 * 60_000; // Meta doesn't report on messages older than this
+
+export async function getDeliveryHealth() {
+  const staleBefore = new Date(Date.now() - STALE_ACCEPTED_MS);
+
+  // Messages sent BEFORE the webhook ever worked will never get a report
+  // (Meta doesn't resend old statuses), so they must not keep the warning on
+  // forever. Once status webhooks have started arriving, only messages sent
+  // after the first one count; and never anything older than 24h.
+  const firstStatusEvent = await prisma.whatsAppWebhookEvent.findFirst({
+    where: { messageId: { not: null } },
+    orderBy: { id: "asc" },
+    select: { createdAt: true },
+  });
+  const windowStart = new Date(
+    Math.max(Date.now() - REPORT_WINDOW_MS, firstStatusEvent ? firstStatusEvent.createdAt.getTime() : 0)
+  );
+
+  const [staleAccepted, lastEvent, lastStatusEvent, unmatchedEvents, failedByCode] = await Promise.all([
+    prisma.whatsAppCampaignRecipient.count({
+      where: { status: "ACCEPTED", updatedAt: { lt: staleBefore, gte: windowStart } },
+    }),
+    prisma.whatsAppWebhookEvent.findFirst({ orderBy: { id: "desc" }, select: { createdAt: true } }),
+    prisma.whatsAppWebhookEvent.findFirst({
+      where: { messageId: { not: null } },
+      orderBy: { id: "desc" },
+      select: { createdAt: true, status: true },
+    }),
+    prisma.whatsAppWebhookEvent.count({
+      where: { processedAt: null, messageId: { not: null }, createdAt: { gt: new Date(Date.now() - 24 * 60 * 60_000) } },
+    }),
+    prisma.whatsAppCampaignRecipient.groupBy({
+      by: ["errorCode"],
+      where: { status: "FAILED", failedAt: { gt: new Date(Date.now() - 7 * 24 * 60 * 60_000) } },
+      _count: { _all: true },
+      orderBy: { _count: { errorCode: "desc" } },
+      take: 5,
+    }),
+  ]);
+  return {
+    staleAccepted,
+    lastEventAt: lastEvent?.createdAt ?? null,
+    lastStatusEventAt: lastStatusEvent?.createdAt ?? null,
+    unmatchedEvents,
+    topFailureCodes: failedByCode.map((r) => ({ code: r.errorCode, count: r._count._all })),
+  };
 }

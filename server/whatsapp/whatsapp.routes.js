@@ -33,6 +33,10 @@ router.use(protect, requireAdmin);
 // Setup check (which .env values are present — never the values)
 router.get("/status", wa.getStatus);
 
+// 🆕 Delivery-report (webhook) diagnostics + one-click WABA subscription
+router.get("/webhook/health", wa.getWebhookHealth);
+router.post("/webhook/subscribe", wa.subscribeWebhook);
+
 // Templates (created/approved in Meta, synced here)
 router.get("/templates", wa.getTemplates);
 router.post("/templates/sync", wa.syncTemplates);

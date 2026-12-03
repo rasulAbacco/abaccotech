@@ -45,6 +45,7 @@ import {
   primaryBtn,
   secondaryBtn,
 } from "./WhatsAppUI";
+import DeliveryReportsNotice from "./DeliveryReportsNotice";
 
 const LIVE = new Set(["SENDING", "SCHEDULED"]);
 
@@ -120,19 +121,27 @@ export default function WhatsAppCampaignDetails() {
     return () => clearTimeout(t);
   }, [rSearchInput]);
 
-  // Live refresh while sending/scheduled, and for 10 minutes after it
-  // completes (delivered/read reports keep arriving from Meta).
+  // Live refresh while sending/scheduled, and after it finishes for as long
+  // as Meta still owes reports (accepted but not yet delivered/read/failed),
+  // up to 24h. Before, polling stopped 10 minutes after completion, so late
+  // delivered/read reports never showed without a manual reload.
+  const st = campaign?.stats || {};
+  const unreported = (st.awaiting || 0) + Math.max((st.confirmedSent || 0) - (st.delivered || 0), 0);
+  const finishedAt = campaign?.completedAt || campaign?.startedAt;
   const recentlyDone =
-    campaign?.status === "COMPLETED" && campaign.completedAt && Date.now() - new Date(campaign.completedAt) < 10 * 60_000;
-  const live = campaign && (LIVE.has(campaign.status) || recentlyDone);
+    campaign && !LIVE.has(campaign.status) && finishedAt && Date.now() - new Date(finishedAt) < 24 * 60 * 60_000;
+  const awaitingReports = Boolean(recentlyDone && unreported > 0);
+  const live = campaign && (LIVE.has(campaign.status) || awaitingReports);
+  const [tick, setTick] = useState(0);
   useEffect(() => {
     if (!live) return undefined;
     const t = setInterval(() => {
       loadCampaign();
       loadRecipients();
-    }, 4000);
+      setTick((n) => n + 1);
+    }, LIVE.has(campaign.status) ? 4000 : 10000);
     return () => clearInterval(t);
-  }, [live, loadCampaign, loadRecipients]);
+  }, [live, campaign?.status, loadCampaign, loadRecipients]);
 
   const run = async (fn, okMessage, confirmText) => {
     if (confirmText && !window.confirm(confirmText)) return false;
@@ -258,7 +267,13 @@ export default function WhatsAppCampaignDetails() {
 
   const stats = [
     { icon: Users, label: "Recipients", value: formatNumber(s.total || (c.status === "DRAFT" || c.status === "SCHEDULED" ? audience : 0)), sub: s.total ? null : "when sent" },
-    { icon: Send, label: "Sent", value: formatNumber(s.sent), sub: `${percent(s.sent, s.total)}%` },
+    {
+      icon: Send,
+      label: "Sent",
+      value: formatNumber(s.sent),
+      // 🆕 Make it clear when "sent" is only "accepted by the API, no report from Meta yet"
+      sub: s.awaiting ? `${percent(s.sent, s.total)}% · ${formatNumber(s.awaiting)} awaiting Meta report` : `${percent(s.sent, s.total)}%`,
+    },
     { icon: CheckCheck, label: "Delivered", value: formatNumber(s.delivered), sub: `${percent(s.delivered, s.sent)}% of sent` },
     { icon: Eye, label: "Read", value: formatNumber(s.read), sub: `${percent(s.read, s.delivered)}% of delivered` },
     { icon: XCircle, label: "Failed", value: formatNumber(s.failed), sub: s.skipped ? `+${formatNumber(s.skipped)} skipped` : null, red: s.failed > 0 },
@@ -274,6 +289,8 @@ export default function WhatsAppCampaignDetails() {
     >
       <ErrorBox error={error} onClose={() => setError(null)} />
       <SuccessBox message={notice} onClose={() => setNotice("")} />
+      {/* 🆕 Explains "stuck at Accepted" (webhook not reaching the backend) */}
+      {(s.awaiting > 0 || s.failed > 0) && <DeliveryReportsNotice refreshKey={Math.floor(tick / 3)} />}
 
       {c.lastError && ["FAILED", "PAUSED"].includes(c.status) && (
         <ErrorBox error={c.lastError} />
@@ -307,7 +324,8 @@ export default function WhatsAppCampaignDetails() {
           {c.completedAt && <span className="text-gray-400">Finished {formatDateTime(c.completedAt)}</span>}
           {live && (
             <span className="flex items-center gap-1.5 text-gray-500 text-xs ml-auto">
-              <RefreshCw className="w-3.5 h-3.5 animate-spin [animation-duration:3s]" /> Updating live
+              <RefreshCw className="w-3.5 h-3.5 animate-spin [animation-duration:3s]" />{" "}
+              {awaitingReports ? "Waiting for Meta delivery reports" : "Updating live"}
             </span>
           )}
         </div>
