@@ -3,7 +3,15 @@
 // 🆕 Admin-only WhatsApp campaign endpoints (mounted at /api/whatsapp).
 // Thin layer: reads the request, calls a service, maps errors to HTTP.
 
-import { MetaApiError, WhatsAppConfigError, checkConnection, getConfigStatus } from "./whatsappMeta.service.js";
+import {
+  MetaApiError,
+  WhatsAppConfigError,
+  checkConnection,
+  getConfigStatus,
+  getSubscribedApps,
+  subscribeAppToBusinessAccount,
+} from "./whatsappMeta.service.js";
+import { getWebhookRuntimeHealth } from "./whatsappWebhook.controller.js";
 import { listTemplates, setTemplateHidden, syncTemplatesFromMeta } from "./whatsappTemplate.service.js";
 import {
   addContact,
@@ -22,6 +30,7 @@ import {
   deleteCampaign,
   deleteCampaigns,
   getCampaignDetails,
+  getDeliveryHealth,
   launchCampaign,
   listCampaigns,
   listRecipients,
@@ -73,6 +82,33 @@ export const getStatus = handle(async (req) => ({
   config: getConfigStatus(),
   ...(req.query.check === "1" ? { connection: await checkConnection() } : {}),
 }));
+
+// 🆕 Why are statuses stuck at "Accepted"? Combines what this server saw
+// (webhook calls since start + stored events) with what Meta says about the
+// account's webhook subscription. ?check=1 also asks Meta (slower).
+export const getWebhookHealth = handle(async (req) => {
+  const result = {
+    config: getConfigStatus(),
+    runtime: getWebhookRuntimeHealth(),
+    delivery: await getDeliveryHealth(),
+    callbackPath: "/webhooks/whatsapp",
+  };
+  if (req.query.check === "1") {
+    try {
+      result.subscribedApps = await getSubscribedApps();
+    } catch (err) {
+      result.subscribedAppsError = err.message;
+    }
+  }
+  return { webhook: result };
+});
+
+// 🆕 Subscribes the app that owns WHATSAPP_TOKEN to the WhatsApp Business
+// Account, so Meta starts sending status webhooks for its numbers.
+export const subscribeWebhook = handle(async () => {
+  await subscribeAppToBusinessAccount();
+  return { subscribedApps: await getSubscribedApps() };
+});
 
 // ── Templates ───────────────────────────────────────────────────────────
 

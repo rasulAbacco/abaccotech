@@ -18,6 +18,20 @@ import { optInByPhone, optOutByPhone } from "./whatsappContact.service.js";
 const STOP_WORDS = new Set(["STOP", "UNSUBSCRIBE", "STOP PROMOTIONS", "STOP PROMOTION", "OPT OUT", "OPTOUT"]);
 const START_WORDS = new Set(["START", "SUBSCRIBE", "RESUME PROMOTIONS"]);
 
+// 🆕 In-memory webhook health (since this server started). Lets the dashboard
+// tell "Meta never called us" apart from "Meta called but we rejected it".
+const health = {
+  verifiedAt: null, // last successful GET verification
+  lastRequestAt: null, // last POST of any kind
+  lastAcceptedAt: null, // last POST that passed the signature check
+  lastStatusAt: null, // last delivery status (sent/delivered/read/failed) in a POST
+  rejectedSignatures: 0,
+  lastRejectedAt: null,
+  lastRejectReason: null,
+};
+
+export const getWebhookRuntimeHealth = () => ({ ...health });
+
 // 🟢 GET — Meta sends hub.mode / hub.verify_token / hub.challenge
 export const verifyWebhook = (req, res) => {
   const mode = req.query["hub.mode"];
@@ -26,6 +40,7 @@ export const verifyWebhook = (req, res) => {
   const expected = process.env.WHATSAPP_VERIFY_TOKEN?.trim();
 
   if (mode === "subscribe" && expected && token === expected) {
+    health.verifiedAt = new Date();
     console.log("✅ [whatsappWebhook] Webhook verified by Meta");
     return res.status(200).type("text/plain").send(String(challenge ?? ""));
   }
@@ -43,16 +58,33 @@ export function isValidSignature(rawBody, signatureHeader, appSecret) {
 
 // 🟢 POST — answer 200 fast (Meta retries slow/failed calls), then process.
 export const receiveWebhook = (req, res) => {
+  health.lastRequestAt = new Date();
+  const reject = (code, reason) => {
+    health.rejectedSignatures += 1;
+    health.lastRejectedAt = new Date();
+    health.lastRejectReason = reason;
+    return res.sendStatus(code);
+  };
+
   const appSecret = process.env.META_APP_SECRET?.trim();
   if (!appSecret) {
     console.error("❌ [whatsappWebhook] META_APP_SECRET is not set — rejecting webhook");
-    return res.sendStatus(500);
+    return reject(500, "META_APP_SECRET is not set in server/.env");
+  }
+  if (!req.rawBody) {
+    // express.json() only keeps raw bytes for application/json bodies
+    console.warn(`❌ [whatsappWebhook] No raw body (content-type: ${req.get("content-type")}) — ignored`);
+    return reject(400, "Request body was not JSON");
   }
   if (!isValidSignature(req.rawBody, req.get("x-hub-signature-256"), appSecret)) {
-    console.warn("❌ [whatsappWebhook] Invalid signature — ignored");
-    return res.sendStatus(401);
+    console.warn(
+      "❌ [whatsappWebhook] Invalid signature — ignored. META_APP_SECRET must be the App Secret of the SAME Meta app " +
+        "the webhook is configured on (App settings → Basic → App secret)."
+    );
+    return reject(401, "Signature mismatch — META_APP_SECRET doesn't belong to the app sending webhooks");
   }
 
+  health.lastAcceptedAt = new Date();
   res.sendStatus(200);
 
   processWebhookPayload(req.body).catch((err) =>
@@ -80,10 +112,18 @@ export async function processWebhookPayload(body) {
     for (const change of entry.changes || []) {
       if (change.field !== "messages") continue;
       const value = change.value || {};
-      if (ourNumberId && value.metadata?.phone_number_id !== ourNumberId) continue; // another number's event
+      if (ourNumberId && String(value.metadata?.phone_number_id ?? "") !== ourNumberId) {
+        console.log(`ℹ️  [whatsappWebhook] event for phone_number_id ${value.metadata?.phone_number_id} ignored (ours is ${ourNumberId})`);
+        continue; // another number's event
+      }
 
       // Delivery statuses for messages we sent
+      if (value.statuses?.length) health.lastStatusAt = new Date();
       for (const st of value.statuses || []) {
+        if (st.status === "failed") {
+          const e = st.errors?.[0];
+          console.warn(`⚠️  [whatsappWebhook] ${st.id} failed → ${e?.code ?? "?"} ${e?.title || e?.message || ""}`);
+        }
         const event = await recordEvent({
           eventKey: `${st.id}:${st.status}`,
           messageId: st.id,

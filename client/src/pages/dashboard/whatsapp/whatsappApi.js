@@ -58,6 +58,10 @@ const q = (params) => {
 export const waApi = {
   status: (check = false) => waRequest(`/status${check ? "?check=1" : ""}`),
 
+  // 🆕 Delivery reports (Meta status webhooks)
+  webhookHealth: (check = false) => waRequest(`/webhook/health${check ? "?check=1" : ""}`),
+  subscribeWebhook: () => waRequest("/webhook/subscribe", { method: "POST" }),
+
   // Templates
   templates: (all = false) => waRequest(`/templates${all ? "?all=1" : ""}`),
   syncTemplates: () => waRequest("/templates/sync", { method: "POST" }),

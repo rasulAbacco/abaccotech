@@ -317,3 +317,30 @@ export async function sendTemplateMessage({ to, templateName, languageCode, comp
   }
   return { messageId, waId: data.contacts?.[0]?.wa_id ?? null };
 }
+// 🆕 Webhook subscription of the WhatsApp Business Account.
+// Setting the Callback URL in the app is not enough: the WABA itself must be
+// subscribed to the app, or Meta sends NO status webhooks for its numbers
+// (sending still works — which is exactly the "stuck at Accepted" symptom).
+//   GET  /{WABA_ID}/subscribed_apps  → apps that receive this account's webhooks
+//   POST /{WABA_ID}/subscribed_apps  → subscribe the app that owns WHATSAPP_TOKEN
+export async function getSubscribedApps() {
+  const c = requireConfig("token", "businessAccountId");
+  const d = await graphRequest(`${c.baseUrl}/${c.apiVersion}/${c.businessAccountId}/subscribed_apps`, { token: c.token });
+  return (d.data || []).map((a) => {
+    const app = a.whatsapp_business_api_data || a;
+    return {
+      id: app.id ? String(app.id) : null,
+      name: app.name || null,
+      overrideCallbackUri: a.override_callback_uri || null,
+    };
+  });
+}
+
+export async function subscribeAppToBusinessAccount() {
+  const c = requireConfig("token", "businessAccountId");
+  const d = await graphRequest(`${c.baseUrl}/${c.apiVersion}/${c.businessAccountId}/subscribed_apps`, {
+    method: "POST",
+    token: c.token,
+  });
+  return { success: d.success !== false };
+}

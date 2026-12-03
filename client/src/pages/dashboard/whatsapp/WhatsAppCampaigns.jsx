@@ -9,10 +9,17 @@ import { CheckCheck, FileText, Megaphone, Plus, Send, Trash2, Users, XCircle, Ey
 import { waApi } from "./whatsappApi";
 import { CAMPAIGN_STATUS, campaignAudienceLabel, formatDateTime, formatNumber, percent } from "./whatsappUtils";
 import { ErrorBox, Spinner, StatusBadge, SuccessBox, WhatsAppShell, cardCls, dangerBtn, primaryBtn } from "./WhatsAppUI";
+import DeliveryReportsNotice from "./DeliveryReportsNotice";
 
 const LIVE = new Set(["SENDING", "SCHEDULED"]);
 // A campaign that is sending right now must be paused or cancelled before it can be deleted.
 const canDelete = (c) => c.status !== "SENDING";
+const REPORT_WINDOW_MS = 24 * 60 * 60_000;
+// 🆕 Delivered / read reports keep arriving from Meta after a campaign
+// finishes, so a recently finished campaign with unreported messages is still "live".
+const awaitingReports = (c) =>
+  (c.stats?.awaiting || 0) + Math.max((c.stats?.confirmedSent || 0) - (c.stats?.delivered || 0), 0) > 0 &&
+  Date.now() - new Date(c.completedAt || c.startedAt || c.createdAt).getTime() < REPORT_WINDOW_MS;
 
 export default function WhatsAppCampaigns() {
   const navigate = useNavigate();
@@ -40,11 +47,17 @@ export default function WhatsAppCampaigns() {
   }, [load]);
 
   const anyLive = campaigns.some((c) => LIVE.has(c.status));
+  const anyAwaiting = campaigns.some(awaitingReports);
+  const [tick, setTick] = useState(0);
   useEffect(() => {
-    if (!anyLive) return undefined;
-    const t = setInterval(load, 5000);
+    if (!anyLive && !anyAwaiting) return undefined;
+    // Fast while sending, slower while only waiting for Meta's reports.
+    const t = setInterval(() => {
+      load();
+      setTick((n) => n + 1);
+    }, anyLive ? 5000 : 15000);
     return () => clearInterval(t);
-  }, [anyLive, load]);
+  }, [anyLive, anyAwaiting, load]);
 
   // Keep the selection in step with the list (deleted ones, or ones that started sending, drop out).
   useEffect(() => {
@@ -131,6 +144,8 @@ export default function WhatsAppCampaigns() {
     >
       <ErrorBox error={error} onClose={() => setError(null)} />
       <SuccessBox message={notice} onClose={() => setNotice("")} />
+      {/* 🆕 Re-checked every few polls (not every 5s) */}
+      {!loading && campaigns.length > 0 && <DeliveryReportsNotice refreshKey={Math.floor(tick / 4)} />}
 
       {loading ? (
         <Spinner label="Loading campaigns..." />
