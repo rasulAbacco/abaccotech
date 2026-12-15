@@ -9,7 +9,9 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   CalendarClock,
   CheckCheck,
+  Check,
   Clock,
+  Copy,
   Eye,
   Pause,
   Pencil,
@@ -60,6 +62,28 @@ const RECIPIENT_FILTERS = [
   { key: "SKIPPED", label: "Skipped" },
 ];
 
+// Copies text to the clipboard (falls back to a hidden textarea on non-secure origins).
+const copyToClipboard = async (text) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+};
+
 const toLocalInput = (date) => {
   const d = new Date(date);
   d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
@@ -84,6 +108,42 @@ export default function WhatsAppCampaignDetails() {
   const [rSearch, setRSearch] = useState("");
   const [rSearchInput, setRSearchInput] = useState("");
   const [rPage, setRPage] = useState(1);
+  const [copyState, setCopyState] = useState({ key: "", msg: "" }); // key: "all" | "filter" | "error"
+
+  // Fetches EVERY recipient for a status (all pages, not just the one on screen)
+  // and copies "Name<TAB>+phone" per line — pastes into Excel / Sheets as 2 columns.
+  const copyRecipients = async (status, key) => {
+    setCopyState({ key, msg: "Copying…" });
+    try {
+      const rows = [];
+      let page = 1;
+      let total = 0;
+      do {
+        const data = await waApi.recipients(id, { status, page, pageSize: 200 });
+        rows.push(...data.recipients);
+        total = data.total;
+        page += 1;
+      } while (rows.length < total && page < 500);
+
+      if (!rows.length) {
+        setCopyState({ key: "error", msg: "Nothing to copy" });
+      } else {
+        const text = rows
+          .map((r) => {
+            const name = (r.contact?.name || "").trim();
+            return name ? `${name}\t+${r.phone}` : `+${r.phone}`;
+          })
+          .join("\n");
+        const ok = await copyToClipboard(text);
+        setCopyState(ok ? { key, msg: `Copied ${rows.length}` } : { key: "error", msg: "Copy failed" });
+      }
+    } catch (e) {
+      setCopyState({ key: "error", msg: e?.message || "Copy failed" });
+    }
+    setTimeout(() => setCopyState({ key: "", msg: "" }), 2500);
+  };
+
+  const rFilterLabel = RECIPIENT_FILTERS.find((f) => f.key === rFilter)?.label || "";
 
   const loadCampaign = useCallback(async () => {
     try {
@@ -370,6 +430,37 @@ export default function WhatsAppCampaignDetails() {
         <div className={`${cardCls} p-6 xl:col-span-2 min-w-0`}>
           <div className="flex flex-col md:flex-row md:items-center gap-3 mb-4">
             <h2 className="text-lg font-semibold text-white mr-auto">Recipients</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => copyRecipients("", "all")}
+                disabled={!s.total || copyState.msg === "Copying…"}
+                className={`${secondaryBtn} px-3 py-2 text-xs disabled:opacity-50`}
+                title="Copy name and phone of all recipients"
+              >
+                {copyState.key === "all" && copyState.msg.startsWith("Copied") ? (
+                  <Check className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                {copyState.key === "all" ? copyState.msg : "Copy all"}
+              </button>
+              {rFilter && (
+                <button
+                  onClick={() => copyRecipients(rFilter, "filter")}
+                  disabled={copyState.msg === "Copying…"}
+                  className={`${secondaryBtn} px-3 py-2 text-xs disabled:opacity-50`}
+                  title={`Copy name and phone of all ${rFilterLabel} recipients`}
+                >
+                  {copyState.key === "filter" && copyState.msg.startsWith("Copied") ? (
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                  {copyState.key === "filter" ? copyState.msg : `Copy ${rFilterLabel}`}
+                </button>
+              )}
+              {copyState.key === "error" && <span className="text-xs text-red-400">{copyState.msg}</span>}
+            </div>
             <div className="relative md:w-56">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
               <input
