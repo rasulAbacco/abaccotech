@@ -6,7 +6,7 @@
 // box says which link in that chain is broken and how to fix it.
 
 import React, { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Info, Loader2, RefreshCw, X } from "lucide-react";
 import { waApi } from "./whatsappApi";
 import { formatDateTime, formatNumber } from "./whatsappUtils";
 import { secondaryBtn } from "./WhatsAppUI";
@@ -25,12 +25,22 @@ const FAILURE_HINTS = {
   130472: "User is part of a Meta experiment — message not delivered.",
 };
 
+const DISMISS_KEY = "wa_delivery_notice_dismissed";
+const readDismissed = () => {
+  try {
+    return localStorage.getItem(DISMISS_KEY) || "";
+  } catch {
+    return "";
+  }
+};
+
 export default function DeliveryReportsNotice({ refreshKey }) {
   const [health, setHealth] = useState(null);
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
   const [message, setMessage] = useState("");
+  const [dismissedSig, setDismissedSig] = useState(readDismissed);
 
   const load = useCallback(async (check = false) => {
     try {
@@ -49,6 +59,27 @@ export default function DeliveryReportsNotice({ refreshKey }) {
   const { delivery, runtime, config } = health;
   const failureHints = (delivery.topFailureCodes || []).filter((f) => FAILURE_HINTS[f.code]);
   if (!delivery.staleAccepted && !failureHints.length) return null;
+
+  // Hide the box once dismissed — it comes back by itself if the numbers change.
+  const signature = `${delivery.staleAccepted}|${failureHints.map((f) => `${f.code}:${f.count}`).join(",")}`;
+  if (dismissedSig === signature) return null;
+  const dismiss = () => {
+    try {
+      localStorage.setItem(DISMISS_KEY, signature);
+    } catch {
+      /* storage blocked — just hide for this session */
+    }
+    setDismissedSig(signature);
+  };
+
+  // Webhook is fine when Meta has sent status updates recently and nothing was rejected.
+  // Then leftover "Accepted" rows are messages Meta simply never reported on — not a setup problem.
+  const lastStatusMs = delivery.lastStatusEventAt ? new Date(delivery.lastStatusEventAt).getTime() : 0;
+  const webhookWorking =
+    config.appSecret &&
+    config.webhookVerifyToken &&
+    !runtime.rejectedSignatures &&
+    lastStatusMs > Date.now() - 24 * 60 * 60_000;
 
   const check = async () => {
     setChecking(true);
@@ -84,6 +115,8 @@ export default function DeliveryReportsNotice({ refreshKey }) {
     reason = IS_LOCAL
       ? "Meta has never called the webhook. Your backend runs on localhost, which Meta can't reach from the internet."
       : "Meta has never called the webhook. The Callback URL or the account subscription isn't set up yet.";
+  } else if (webhookWorking) {
+    reason = `Your webhook is working (last status update ${formatDateTime(delivery.lastStatusEventAt)}). Meta hasn't sent a status for these yet — it often reports late (sometimes hours) when the number can't receive the message or Meta is holding it. They update on their own as reports arrive; nothing on your side needs fixing.`;
   } else {
     reason = `The last webhook arrived ${formatDateTime(delivery.lastEventAt || runtime.lastRequestAt)}, but these messages have no report yet.`;
   }
@@ -92,14 +125,24 @@ export default function DeliveryReportsNotice({ refreshKey }) {
   const appSubscribed = Array.isArray(subscribed) && subscribed.length > 0;
 
   return (
-    <div className="bg-amber-500/10 border border-amber-500/30 text-amber-100 rounded-xl px-4 py-3 text-sm mb-6">
+    <div
+      className={`${
+        webhookWorking
+          ? "bg-sky-500/10 border-sky-500/30 text-sky-100"
+          : "bg-amber-500/10 border-amber-500/30 text-amber-100"
+      } border rounded-xl px-4 py-3 text-sm mb-6`}
+    >
       <div className="flex gap-3">
-        <AlertTriangle className="w-5 h-5 shrink-0 text-amber-400 mt-0.5" />
+        {webhookWorking ? (
+          <Info className="w-5 h-5 shrink-0 text-sky-400 mt-0.5" />
+        ) : (
+          <AlertTriangle className="w-5 h-5 shrink-0 text-amber-400 mt-0.5" />
+        )}
         <div className="min-w-0 flex-1">
           {delivery.staleAccepted > 0 && (
             <>
-              <p className="font-semibold text-amber-300">
-                {formatNumber(delivery.staleAccepted)} message{delivery.staleAccepted === 1 ? "" : "s"} have no delivery report from Meta
+              <p className={`font-semibold ${webhookWorking ? "text-sky-300" : "text-amber-300"}`}>
+                {formatNumber(delivery.staleAccepted)} message{delivery.staleAccepted === 1 ? "" : "s"} {delivery.staleAccepted === 1 ? "has" : "have"} no delivery report from Meta
               </p>
               <p className="mt-0.5">
                 Meta accepted them, but Sent / Delivered / Read / Failed only arrive through the webhook. {reason}
@@ -108,7 +151,7 @@ export default function DeliveryReportsNotice({ refreshKey }) {
           )}
           {failureHints.map((f) => (
             <p key={f.code} className="mt-1">
-              <span className="font-semibold text-amber-300">
+              <span className={`font-semibold ${webhookWorking ? "text-sky-300" : "text-amber-300"}`}>
                 {formatNumber(f.count)} failed with code {f.code}:
               </span>{" "}
               {FAILURE_HINTS[f.code]}
@@ -116,16 +159,21 @@ export default function DeliveryReportsNotice({ refreshKey }) {
           ))}
 
           <div className="flex flex-wrap gap-2 mt-3">
-            <button onClick={() => setOpen((v) => !v)} className={`${secondaryBtn} py-1.5`}>
-              {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />} How to fix
-            </button>
+            {!webhookWorking && (
+              <button onClick={() => setOpen((v) => !v)} className={`${secondaryBtn} py-1.5`}>
+                {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />} How to fix
+              </button>
+            )}
             <button onClick={check} disabled={checking} className={`${secondaryBtn} py-1.5`}>
               {checking ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />} Check with Meta
+            </button>
+            <button onClick={dismiss} className={`${secondaryBtn} py-1.5`} title="Hide until the numbers change">
+              <X className="w-4 h-4" /> Dismiss
             </button>
           </div>
           {message && <p className="mt-2 text-amber-200">{message}</p>}
 
-          {open && (
+          {open && !webhookWorking && (
             <div className="mt-3 space-y-3 text-amber-100/90">
               {Array.isArray(subscribed) && (
                 <div className="flex flex-wrap items-center gap-2">

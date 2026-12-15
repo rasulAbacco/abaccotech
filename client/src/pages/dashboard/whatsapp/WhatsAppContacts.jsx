@@ -4,7 +4,7 @@
 // tag and opt contacts out/in.
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Download, Plus, Search, Trash2, Upload, UserCheck, UserX } from "lucide-react";
+import { ArrowLeft, ChevronRight, Download, Plus, Search, Tag as TagIcon, Trash2, Upload, UserCheck, UserX } from "lucide-react";
 import { downloadSampleCsv, waApi } from "./whatsappApi";
 import { formatDateTime, formatNumber } from "./whatsappUtils";
 import {
@@ -18,6 +18,8 @@ import {
   primaryBtn,
   secondaryBtn,
 } from "./WhatsAppUI";
+
+const UNTAGGED = "__untagged__"; // contacts added one by one (no tag)
 
 const STATUS_FILTERS = [
   { key: "active", label: "Active" },
@@ -47,10 +49,15 @@ export default function WhatsAppContacts() {
     }
   }, []);
 
+  // Default view: tag cards on top + single (untagged) contacts below.
+  // Searching, a tag, or Opted out / All switches to the normal list.
+  const grouped = !tag && !search && status === "active";
+  const queryTag = grouped ? UNTAGGED : tag;
+
   const loadContacts = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await waApi.contacts({ search, tag, status, page, pageSize: 50 });
+      const data = await waApi.contacts({ search, tag: queryTag, status, page, pageSize: 50 });
       setList(data);
       setError(null);
     } catch (err) {
@@ -58,7 +65,7 @@ export default function WhatsAppContacts() {
     } finally {
       setLoading(false);
     }
-  }, [search, tag, status, page]);
+  }, [search, queryTag, status, page]);
 
   useEffect(() => {
     loadTags();
@@ -145,6 +152,7 @@ export default function WhatsAppContacts() {
             className={`${inputCls} lg:w-56`}
           >
             <option value="">All tags</option>
+            <option value={UNTAGGED}>Single contacts (no tag)</option>
             {namedTags.map((t) => (
               <option key={t.tag} value={t.tag}>
                 {t.tag} ({t.count})
@@ -169,11 +177,66 @@ export default function WhatsAppContacts() {
           </div>
         </div>
 
+        {grouped && namedTags.length > 0 && (
+          <div className="mb-8">
+            <h3 className="text-sm font-semibold text-gray-300 mb-3">Tag groups</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {namedTags.map((t) => (
+                <button
+                  key={t.tag}
+                  onClick={() => {
+                    setTag(t.tag);
+                    setPage(1);
+                  }}
+                  className="flex items-center gap-3 text-left bg-gray-800/40 border border-gray-800 hover:border-green-500/50 hover:bg-gray-800/70 rounded-xl px-4 py-3 transition"
+                >
+                  <span className="w-9 h-9 rounded-lg bg-green-500/10 text-green-400 flex items-center justify-center shrink-0">
+                    <TagIcon className="w-4 h-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-white text-sm font-medium truncate">{t.tag}</span>
+                    <span className="block text-xs text-gray-400">
+                      {formatNumber(t.count)} contact{t.count === 1 ? "" : "s"}
+                    </span>
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-gray-500 shrink-0" />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {grouped && namedTags.length > 0 && (
+          <h3 className="text-sm font-semibold text-gray-300 mb-3">
+            Single contacts <span className="text-gray-500 font-normal">({formatNumber(list.total)})</span>
+          </h3>
+        )}
+
+        {tag && (
+          <div className="flex items-center gap-3 mb-4">
+            <button
+              onClick={() => {
+                setTag("");
+                setPage(1);
+              }}
+              className="inline-flex items-center gap-1.5 text-sm text-gray-300 hover:text-white"
+            >
+              <ArrowLeft className="w-4 h-4" /> All groups
+            </button>
+            <span className="text-white font-semibold">{tag === UNTAGGED ? "Single contacts" : tag}</span>
+            <span className="text-xs text-gray-500">({formatNumber(list.total)})</span>
+          </div>
+        )}
+
         {loading && list.contacts.length === 0 ? (
           <Spinner label="Loading contacts..." />
         ) : list.contacts.length === 0 ? (
           <p className="text-gray-500 text-sm py-10 text-center">
-            {search || tag || status !== "active" ? "No contacts match these filters." : "No contacts yet — import a file above."}
+            {search || tag || status !== "active"
+              ? "No contacts match these filters."
+              : namedTags.length
+                ? "No single contacts — every contact belongs to a tag group above."
+                : "No contacts yet — import a file above."}
           </p>
         ) : (
           <div className="overflow-x-auto">

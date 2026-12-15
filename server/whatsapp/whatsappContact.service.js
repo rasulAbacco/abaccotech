@@ -202,12 +202,16 @@ export async function importContacts(rows, { defaultTag = null } = {}) {
 
 // ── Queries / single-contact actions ────────────────────────────────────
 
+// Special tag value the dashboard sends to list contacts that have no tag.
+const UNTAGGED = "__untagged__";
+
 export async function listContacts({ search, tag, status = "active", page = 1, pageSize = 50 }) {
   const where = {};
   const AND = [];
   if (status === "active") Object.assign(where, ACTIVE_CONTACT_WHERE);
   else if (status === "opted_out") AND.push({ OR: [{ optedOutAt: { not: null } }, { optedIn: false }] });
-  if (tag) where.tag = tag;
+  if (tag === UNTAGGED) where.tag = null; // contacts added one by one, with no tag
+  else if (tag) where.tag = tag;
   if (search) {
     const digits = search.replace(/\D/g, "");
     AND.push({
